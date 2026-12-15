@@ -171,7 +171,8 @@
 		};
 
 		cr8_0_rproc: cr8_0 {
-			memory-region = <&vdev1vring0>, <&vdev1vring1>, <&vdev1buffer>,
+			memory-region = <&cr8_px4_image>,
+					 <&vdev1vring0>, <&vdev1vring1>, <&vdev1buffer>,
 					 <&vdev1vring0_ch1>, <&vdev1vring1_ch1>, <&vdev1buffer_ch1>;
 			status = "okay";
 		};
@@ -190,6 +191,16 @@
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
+
+		/* CR8_0 PX4 firmware image (DDR 0x41000000-0x417FFFFF, 8 MB):
+		 * the ELF DDR segment is loaded here. The address comes from the PX4
+		 * firmware linker script (PX4-Autopilot repo,
+		 * boards/renesas/rzv2h-rdk/nuttx-config/scripts/script.ld).
+		 */
+		cr8_px4_image: cr8_px4_image@41000000 {
+			reg = <0x0 0x41000000 0x0 0x00800000>;
+			no-map;
+		};
 
 		/* CM33 ch0 */
 		vdev0vring0: vdev0vring0@43000000 {
