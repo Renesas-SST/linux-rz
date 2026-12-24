@@ -2,6 +2,8 @@
 
 #include <linux/cleanup.h>
 #include <linux/delay.h>
+#include <linux/io.h>
+#include <linux/kthread.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -90,6 +92,29 @@
 #define RZV2H_CR8_CORE0_NUMBER		0x1
 #define RZV2H_CR8_CORE1_NUMBER		0x2
 
+/*
+ * RZ/V2H CR8_0 doorbell: MHU-B, non-secure register view (A55 base 0x10480000,
+ * one 0x20-byte register block per channel).
+ *
+ * Linux -> R8 notification uses message block 3 (R8 IRQ 314). R8 -> Linux
+ * notification uses the response block 6 (GIC SPI 351, GIC 383), as channel 3
+ * sends responses in the FSP channel table. Each block has an 8-byte
+ * shared-memory slot at 0x42f03000 + 8 * channel: the R8 writes its vqid at
+ * slot 3 offset 0 (0x42f03018); Linux writes its vqid at slot 3 offset 4.
+ */
+#define RZV2H_MHU_BLOCK_STRIDE		0x20
+#define RZV2H_MHU_MSG_INT_STS		0x00
+#define RZV2H_MHU_MSG_INT_SET		0x04
+#define RZV2H_MHU_MSG_INT_CLR		0x08
+#define RZV2H_MHU_KICK_BLOCK		3
+#define RZV2H_MHU_RSP_BLOCK			6
+#define RZV2H_MHU_RSP_INT_STS		0x10
+#define RZV2H_MHU_RSP_INT_CLR		0x18
+#define RZV2H_MHU_SHM_SLOT_SIZE		0x8
+#define RZV2H_MHU_SHM_KICK_OFF		(RZV2H_MHU_KICK_BLOCK * RZV2H_MHU_SHM_SLOT_SIZE + 0x4)
+#define RZV2H_MHU_SHM_IRQ_OFF		(RZV2H_MHU_KICK_BLOCK * RZV2H_MHU_SHM_SLOT_SIZE + 0x0)
+#define RZV2H_MHU_KICK_TIMEOUT		1000	/* 1 us polls, then drop */
+
 /* ------------------------------------------------------------------ */
 /* RZ/G2L (and RZ/V2L) specific registers and masks                   */
 /* ------------------------------------------------------------------ */
@@ -137,6 +162,9 @@ struct rz_rproc_pdata {
 	u32 bootaddr[2];
 	u32 core; /* RZ/V2H core id; 0 (CM33) for RZ/G2L */
 	bool cr8_cluster_held;
+	void __iomem *mhu_base;	/* RZ/V2H CR8 doorbell (NULL: no doorbell) */
+	void __iomem *mhu_shm;	/* MHU shared-memory slots (vqid) */
+	struct task_struct *mhu_task;	/* polls the R8 response status */
 };
 
 /*
@@ -347,9 +375,107 @@ static int rz_rproc_attach(struct rproc *rproc)
 	return 0;
 }
 
+static void __iomem *rz_rproc_mhu_block(struct rz_rproc_pdata *pdata,
+					unsigned int block)
+{
+	return pdata->mhu_base + block * RZV2H_MHU_BLOCK_STRIDE;
+}
+
 static void rz_rproc_kick(struct rproc *rproc, int vqid)
 {
-	/* Not supported Linux RPMsg yet */
+	struct rz_rproc_pdata *pdata = rproc->priv;
+	void __iomem *blk;
+	unsigned int timeout = RZV2H_MHU_KICK_TIMEOUT;
+
+	if (!pdata->mhu_base)
+		return;
+
+	blk = rz_rproc_mhu_block(pdata, RZV2H_MHU_KICK_BLOCK);
+
+	/* Wait until R8 has taken the previous notification */
+	while (readl(blk + RZV2H_MHU_MSG_INT_STS)) {
+		if (!--timeout) {
+			dev_err(&rproc->dev, "MHU busy, dropping notify %d\n",
+				vqid);
+			return;
+		}
+		udelay(1);
+	}
+
+	writel(vqid, pdata->mhu_shm + RZV2H_MHU_SHM_KICK_OFF);
+	writel(BIT(0), blk + RZV2H_MHU_MSG_INT_SET);
+}
+
+/*
+ * The R8 response interrupt (GIC 383) is never asserted on the RZ/V2H,
+ * so the response status is polled instead. Read the vqid, acknowledge the
+ * bit, then hand the vring over.
+ */
+static int rz_rproc_mhu_poll(void *data)
+{
+	struct rproc *rproc = data;
+	struct rz_rproc_pdata *pdata = rproc->priv;
+	void __iomem *rsp = rz_rproc_mhu_block(pdata, RZV2H_MHU_RSP_BLOCK);
+	u32 vqid;
+
+	while (!kthread_should_stop()) {
+		if (!(readl(rsp + RZV2H_MHU_RSP_INT_STS) & BIT(0))) {
+			usleep_range(500, 1000);
+			continue;
+		}
+
+		vqid = readl(pdata->mhu_shm + RZV2H_MHU_SHM_IRQ_OFF);
+		writel(BIT(0), rsp + RZV2H_MHU_RSP_INT_CLR);
+		rproc_vq_interrupt(rproc, vqid);
+	}
+
+	return 0;
+}
+
+static void rz_rproc_mhu_stop(void *data)
+{
+	struct rz_rproc_pdata *pdata = data;
+
+	kthread_stop(pdata->mhu_task);
+}
+
+/*
+ * Map the CR8 doorbell and start the response poller. Only CR8 descriptions
+ * that list the "cr8_mhu" and "cr8_mhu_shm" regions get a doorbell; others
+ * keep the no-op kick.
+ */
+static int rz_rproc_mhu_setup(struct platform_device *pdev,
+			      struct rproc *rproc)
+{
+	struct device *dev = &pdev->dev;
+	struct rz_rproc_pdata *pdata = rproc->priv;
+	struct resource *res;
+
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "cr8_mhu");
+	if (!res)
+		return 0;
+
+	pdata->mhu_base = devm_ioremap(dev, res->start, resource_size(res));
+	if (!pdata->mhu_base)
+		return -ENOMEM;
+
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "cr8_mhu_shm");
+	if (!res)
+		return -EINVAL;
+
+	pdata->mhu_shm = devm_ioremap_wc(dev, res->start, resource_size(res));
+	if (!pdata->mhu_shm)
+		return -ENOMEM;
+
+	pdata->mhu_task = kthread_run(rz_rproc_mhu_poll, rproc, "%s-mhu",
+				      dev_name(dev));
+	if (IS_ERR(pdata->mhu_task)) {
+		dev_err(dev, "failed to start MHU poller: %ld\n",
+			PTR_ERR(pdata->mhu_task));
+		return PTR_ERR(pdata->mhu_task);
+	}
+
+	return devm_add_action_or_reset(dev, rz_rproc_mhu_stop, pdata);
 }
 
 /* ================================================================== */
@@ -1267,6 +1393,12 @@ static int rz_rproc_probe(struct platform_device *pdev)
 				return -EINVAL;
 			}
 		}
+	}
+
+	if (rz_rproc_is_cr8(pdata)) {
+		ret = rz_rproc_mhu_setup(pdev, rproc);
+		if (ret)
+			return ret;
 	}
 
 	rproc->auto_boot = of_property_read_bool(np, "renesas,rz-autoboot");
