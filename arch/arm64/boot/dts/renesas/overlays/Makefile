@@ -23,3 +23,10 @@ dtb-y += rzv2h-rdk-1.0-audio-codec.dtbo
 dtb-y += imdt-v2h-sbc-1.0-dsi.dtbo
 dtb-y += imdt-v2h-sbc-1.0-cru-csi22-ar1335.dtbo
 dtb-y += imdt-v2h-sbc-1.0-cru-csi23-ar1335.dtbo
+
+# RCar V4H Sparrow-Hawk UIO overlay
+dtb-y += sparrow-hawk-1.0-uio.dtbo
+dtb-y += sparrow-hawk-1.0-cru-csi-j1-imx219.dtbo
+dtb-y += sparrow-hawk-1.0-cru-csi-j2-imx219.dtbo
+dtb-y += sparrow-hawk-1.0-cru-csi-j1-imx708.dtbo
+dtb-y += sparrow-hawk-1.0-cru-csi-j2-imx708.dtbo
